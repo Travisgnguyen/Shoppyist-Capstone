@@ -1,0 +1,9 @@
+Pro-Tip for your "Shoppyist" Project:
+Since you are mapping Employer data to score companies, "Memo" entries are actually your best friend, provided you ignore the parent transfer.
+
+If you see a transfer from "Trump Victory" (a JFC) for $100,000, that row has no employer data. The "Memo" rows underneath it do have the employer data for the individuals who provided that $100,000.
+
+Revised Strategy: 1.  Keep the Memo entries (memo_cd = 'X') because they contain the rich employer/scoring data.
+2.  Remove the Transfer rows (Transaction Type 18J or 18K) which represent the lump sum.
+
+This ensures you capture every individual's political lean while only counting the money once!
