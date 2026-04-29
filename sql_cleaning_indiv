@@ -1,0 +1,22 @@
+SELECT 
+    cmte_id,
+    employer,
+    occupation,
+    transaction_amt,
+    transaction_dt
+FROM individual_contributions_2526
+WHERE 
+    -- 1. Remove Memos (prevents double counting JFC transfers)
+    (memo_cd IS NULL OR memo_cd != 'X') 
+    
+    -- 2. Only actual contributions (15 is the standard code for individuals)
+    AND transaction_tp IN ('15', '15E', '15J') 
+    
+    -- 3. Remove refunds and internal transfers
+    AND transaction_tp NOT IN ('22Y', '17Y')
+    
+    -- 4. Focus on Individuals
+    AND entity_tp = 'IND'
+    
+    -- 5. Ensure it's positive "New" money
+    AND transaction_amt > 0;
