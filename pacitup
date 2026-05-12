@@ -1,0 +1,106 @@
+import pandas as pd
+import numpy as np
+
+def clean_fec_name(fec_name):
+    """Translates FEC names 'LASTNAME, FIRSTNAME' into 'first last'."""
+    if pd.isna(fec_name):
+        return ""
+    parts = str(fec_name).split(',')
+    if len(parts) >= 2:
+        last = parts[0].strip().lower()
+        first = parts[1].strip().split(' ')[0].lower()
+        return f"{first} {last}"
+    return str(fec_name).lower()
+
+def generate_pac_scores_raw(fec_pas2_path, fec_cn_path, house_file, senate_file):
+    print("1. Loading and Merging Candidate Scores...")
+    
+    # Load and standardize House/Senate scores
+    df_house = pd.read_csv(house_file)
+    df_senate = pd.read_csv(senate_file).rename(columns={
+        'Name': 'name',
+        'Abortion_Score': 'abortion_score',
+        'Gun_Score': 'gun_score',
+        'Union_Score': 'union_score',
+        'Environment_Score': 'env_score'
+    })
+    
+    df_scores = pd.concat([df_house, df_senate], ignore_index=True)
+    df_scores['name'] = df_scores['name'].str.lower().str.strip()
+    df_scores = df_scores.drop_duplicates(subset=['name'])
+    
+    issues = ['abortion_score', 'gun_score', 'union_score', 'env_score']
+    df_scores[issues] = df_scores[issues].fillna(0)
+
+    # Load FEC Candidate Master
+    cn_columns = ['CAND_ID', 'CAND_NAME', 'CAND_PTY_AFFILIATION', 'CAND_ELECTION_YR', 
+                  'CAND_OFFICE_ST', 'CAND_OFFICE', 'CAND_OFFICE_DISTRICT', 'CAND_ICI', 
+                  'CAND_STATUS', 'CAND_PCC', 'CAND_ST1', 'CAND_ST2', 'CAND_CITY', 
+                  'CAND_ST', 'CAND_ZIP']
+    df_fec_cands = pd.read_csv(fec_cn_path, sep='|', names=cn_columns, usecols=['CAND_ID', 'CAND_NAME'], dtype=str)
+    df_fec_cands['name'] = df_fec_cands['CAND_NAME'].apply(clean_fec_name)
+
+    # Merge our scores with FEC IDs
+    df_cands_scored = df_fec_cands.merge(df_scores, on='name', how='inner').drop_duplicates(subset=['CAND_ID'])
+
+    print("2. Processing FEC Transactions...")
+    fec_columns = ['CMTE_ID', 'AMNDT_IND', 'RPT_TP', 'TRANSACTION_PGI', 'IMAGE_NUM',
+                   'TRANSACTION_TP', 'ENTITY_TP', 'NAME', 'CITY', 'STATE', 'ZIP_CODE',
+                   'EMPLOYER', 'OCCUPATION', 'TRANSACTION_DT', 'TRANSACTION_AMT',
+                   'OTHER_ID', 'CAND_ID', 'TRAN_ID', 'FILE_NUM', 'MEMO_CD',
+                   'MEMO_TEXT', 'SUB_ID']
+    df_fec = pd.read_csv(fec_pas2_path, sep='|', names=fec_columns, 
+                         usecols=['CMTE_ID', 'OTHER_ID', 'CAND_ID', 'TRANSACTION_AMT'], dtype=str)
+    
+    df_fec['TRANSACTION_AMT'] = pd.to_numeric(df_fec['TRANSACTION_AMT'], errors='coerce')
+    df_fec = df_fec[df_fec['TRANSACTION_AMT'] > 0]
+    
+    total_out = df_fec.groupby('CMTE_ID')['TRANSACTION_AMT'].sum().reset_index().rename(columns={'TRANSACTION_AMT': 'TOTAL_OUT'})
+    df_fec = df_fec.merge(total_out, on='CMTE_ID')
+    df_fec['PCT_OUT'] = df_fec['TRANSACTION_AMT'] / df_fec['TOTAL_OUT']
+
+    print("3. Building Matrices...")
+    is_cand_donation = df_fec['CAND_ID'].notna() & (df_fec['CAND_ID'].str.strip() != '')
+    pac_to_cand = df_fec[is_cand_donation].merge(df_cands_scored, on='CAND_ID', how='inner')
+    pac_to_cand_weights = pac_to_cand.groupby(['CMTE_ID', 'CAND_ID'])['PCT_OUT'].sum().reset_index()
+    pac_to_pac = df_fec[~is_cand_donation & df_fec['OTHER_ID'].str.startswith('C', na=False)]
+    pac_to_pac_weights = pac_to_pac.groupby(['CMTE_ID', 'OTHER_ID'])['PCT_OUT'].sum().reset_index()
+
+    all_pacs = list(set(df_fec['CMTE_ID']).union(set(pac_to_pac['OTHER_ID'])))
+    all_cands = list(df_cands_scored['CAND_ID'].unique())
+    n, m = len(all_pacs), len(all_cands)
+    pac_idx = {p: i for i, p in enumerate(all_pacs)}
+    cand_idx = {c: i for i, c in enumerate(all_cands)}
+
+    Q = np.zeros((n, n))
+    for _, r in pac_to_pac_weights.iterrows():
+        if r['OTHER_ID'] in pac_idx: Q[pac_idx[r['CMTE_ID']], pac_idx[r['OTHER_ID']]] = r['PCT_OUT']
+    R = np.zeros((n, m))
+    for _, r in pac_to_cand_weights.iterrows():
+        R[pac_idx[r['CMTE_ID']], cand_idx[r['CAND_ID']]] = r['PCT_OUT']
+    C = np.zeros((m, len(issues)))
+    for _, r in df_cands_scored.iterrows():
+        C[cand_idx[r['CAND_ID']]] = [r[iss] for iss in issues]
+
+    print("4. Solving Markov Chain...")
+    Q = Q * 0.999999 
+    I = np.eye(n)
+    N = np.linalg.solve(I - Q, I)
+    B_prob = N.dot(R)
+    
+    # Raw Scores = Absorption Probabilities * Candidate Scores
+    S = B_prob.dot(C)
+
+    print("5. Exporting Raw Results...")
+    final_df = pd.DataFrame(S, columns=issues)
+    final_df['CMTE_ID'] = all_pacs
+    
+    # We still calculate percent_tracked as metadata, but we do NOT use it to scale the scores
+    final_df['percent_tracked'] = np.sum(B_prob, axis=1) * 100
+
+    final_df = final_df[['CMTE_ID', 'percent_tracked'] + issues]
+    final_df.to_csv('unified_pac_scores_raw.csv', index=False)
+    print("Success! Saved raw unified scores.")
+    return final_df
+
+generate_pac_scores_raw('committee_candidate\itpas2.txt', 'candidatemaster\cn.txt', 'cleaned_all_scores_flipped.csv', 'Standardized_Senate_Issue_Scores_2024.csv')
