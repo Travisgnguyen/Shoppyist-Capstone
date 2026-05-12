@@ -1,0 +1,594 @@
+"""
+Political Donation Scoring Pipeline
+====================================
+Scores Fortune 1000 companies on four issues (abortion, gun control,
+unions, environment) based on:
+  1. Employee donations → direct-to-candidate scores  (via FEC CCL bridge)
+  2. Company/employee donations → PAC scores
+
+FIX (v2)
+--------
+The original Step 3 joined staging.cleaned_name (the *donor* name) against
+candidate scores, which is wrong — cleaned_name is the donor, not the
+candidate.  The correct path is:
+
+    staging.cmte_id  →  ccl_bridge.cmte_id  →  ccl_bridge.cand_id
+                     →  candidate_scores_ref.cand_id  →  issue scores
+
+This requires two extra FEC bulk files (downloaded once):
+    cn.txt   — Candidate Master  (CAND_ID → CAND_NAME)
+    ccl.txt  — Candidate-Committee Linkage  (CAND_ID → CMTE_ID)
+
+Point CN_PATH and CCL_PATH at those files before running.
+
+Usage
+-----
+Configure DB_URL, file paths, then run:
+    python political_scoring_pipeline.py
+
+Postgres output tables (schema: draft):
+    draft.ccl_bridge                ← new: FEC committee→candidate map
+    draft.candidate_scores_ref      ← candidate scores keyed on cand_id
+    draft.company_candidate_scores  ← fixed direct-donation scores
+    draft.company_pac_scores
+    draft.company_final_scores      ← main deliverable
+
+CSV: company_final_scores.csv
+"""
+
+import re
+import logging
+import warnings
+from pathlib import Path
+import json
+
+import numpy as np
+import pandas as pd
+from rapidfuzz import process, fuzz
+from sqlalchemy import create_engine, text
+
+warnings.filterwarnings("ignore")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger(__name__)
+
+# ──────────────────────────────────────────────────────────────────────────────
+# CONFIGURATION  — edit these before running
+# ──────────────────────────────────────────────────────────────────────────────
+
+TARGET_YEAR = 2018 # <--- Change this to switch years (e.g., 2018, 2020, 2022)
+
+DB_URL      = "postgresql://postgres:Madfrog798238*@localhost:5432/lobbyview"
+
+# Paths to the reference files shipped alongside this script
+F1000_CSV    = Path("fortune1000_2024.csv")
+CAND_CSV     = Path(f"{TARGET_YEAR}_house_scores.csv")
+SENATE_CSV   = Path(f"{TARGET_YEAR}_senate_scores.csv")
+PAC_CSV      = Path("unified_pac_scores_raw.csv")
+BOARDS_JSON  = Path(f"fortune1000_boards_mar_jun_{TARGET_YEAR}.json")
+
+# FEC bulk files — download from https://www.fec.gov/data/browse-data/?tab=bulk-data
+# under "2023-2024":  cn.zip → cn.txt,  ccl.zip → ccl.txt
+CN_PATH      = Path(f"{TARGET_YEAR}/cn.txt")    # Candidate Master
+CCL_PATH     = Path(f"{TARGET_YEAR}/ccl.txt")   # Candidate-Committee Linkage
+
+# Fuzzy-match threshold (0-100).  Lower = more matches, more false positives.
+# 88 is a good starting point; raise to 92 for precision, lower to 82 for recall.
+FUZZY_THRESHOLD = 88
+
+# Minimum PAC coverage to trust a PAC score (0-100 %)
+MIN_PAC_COVERAGE = 10.0
+
+# Output schema in Postgres
+OUT_SCHEMA = "draft"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# STEP 0 — helpers
+# ──────────────────────────────────────────────────────────────────────────────
+
+_STRIP_RE = re.compile(
+    r"\b(inc|llc|ltd|corp|corporation|co|company|group|holdings|"
+    r"international|global|services|solutions|technologies|tech|"
+    r"enterprises|partners|associates|usa|us|america|american)\b"
+    r"|[^a-z0-9 ]",
+    re.I,
+)
+
+
+def normalise(name: str) -> str:
+    """Lowercase, remove common suffixes/punctuation, collapse whitespace."""
+    if not isinstance(name, str):
+        return ""
+    s = name.lower()
+    s = _STRIP_RE.sub(" ", s)
+    return " ".join(s.split())
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# STEP 1 — load reference data
+# ──────────────────────────────────────────────────────────────────────────────
+
+def load_reference_data():
+    log.info("Loading Fortune 1000 list …")
+    f1000 = pd.read_csv(F1000_CSV, usecols=["Company", "Ticker"])
+    f1000["norm"] = f1000["Company"].map(normalise)
+
+    # Dictionary to catch and fix all variations of headers in your CSVs
+    col_map = {
+        "housemember_name":  "name",
+        "senatemember_name": "name",
+        "candidate_name":    "name",
+        "abortion_score":    "abortion_score",
+        "gun_score":         "gun_score",
+        "union_score":       "union_score",
+        "environment_score": "env_score", 
+        "env_score":         "env_score"  
+    }
+
+    log.info("Loading House candidate scores …")
+    house = pd.read_csv(CAND_CSV)
+    house.columns = house.columns.str.strip().str.lower()
+    house = house.rename(columns=col_map)
+
+    log.info("Loading Senate candidate scores …")
+    senate = pd.read_csv(SENATE_CSV)
+    senate.columns = senate.columns.str.strip().str.lower()
+    senate = senate.rename(columns=col_map)
+
+    # Combine House and Senate
+    cand = pd.concat([house, senate], ignore_index=True)
+    
+    # Ensure the name column exists and is formatted correctly
+    if "name" in cand.columns:
+        cand["name"] = cand["name"].astype(str).str.lower().str.strip()
+    else:
+        log.error(f"Failed to create 'name' column. Existing columns are: {cand.columns.tolist()}")
+
+    # Ensure all issue columns exist to prevent downstream errors
+    issues = ["abortion_score", "gun_score", "union_score", "env_score"]
+    for issue in issues:
+        if issue not in cand.columns:
+            cand[issue] = 0
+    cand[issues] = cand[issues].fillna(0)
+
+    log.info("Loading FEC Candidate Master (cn.txt) …")
+    cn_cols = ["CAND_ID", "CAND_NAME"]
+    cn = pd.read_csv(
+        CN_PATH, sep="|",
+        names=["CAND_ID","CAND_NAME","CAND_PTY_AFFILIATION","CAND_ELECTION_YR",
+               "CAND_OFFICE_ST","CAND_OFFICE","CAND_OFFICE_DISTRICT","CAND_ICI",
+               "CAND_STATUS","CAND_PCC","CAND_ST1","CAND_ST2","CAND_CITY",
+               "CAND_ST","CAND_ZIP"],
+        usecols=cn_cols, dtype=str,
+    )
+    cn["name"] = cn["CAND_NAME"].apply(_clean_fec_name)
+
+    # Merge on the newly standardized 'name' column
+    cand_scored = cn.merge(cand, on="name", how="inner").drop_duplicates(subset=["CAND_ID"])
+    log.info(f"  {len(cand_scored):,} scored candidates matched to FEC CAND_IDs")
+
+    log.info("Loading PAC scores …")
+    pac = pd.read_csv(PAC_CSV)
+    pac.columns = pac.columns.str.strip().str.lower()
+
+    log.info("Loading board data …")
+    with open(BOARDS_JSON) as fh:
+        boards_raw = json.load(fh)
+
+    board_rows = []
+    for filing in boards_raw:
+        ticker  = filing.get("ticker", "")
+        company = filing.get("entityName", "")
+        for d in filing.get("directors", []):
+            board_rows.append({
+                "ticker":        ticker,
+                "company":       company,
+                "director_name": d.get("name", ""),
+            })
+    boards = pd.DataFrame(board_rows)
+
+    return f1000, cand_scored, pac, boards
+
+
+def _clean_fec_name(fec_name: str) -> str:
+    """Convert FEC 'LASTNAME, FIRSTNAME' → 'firstname lastname'."""
+    if pd.isna(fec_name):
+        return ""
+    parts = str(fec_name).split(",")
+    if len(parts) >= 2:
+        last  = parts[0].strip().lower()
+        first = parts[1].strip().split(" ")[0].lower()
+        return f"{first} {last}"
+    return str(fec_name).lower()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# STEP 2 — fuzzy-match employers → Fortune 1000
+# ──────────────────────────────────────────────────────────────────────────────
+
+def build_employer_mapping(engine, f1000: pd.DataFrame) -> pd.DataFrame:
+    log.info("Pulling distinct employers from Postgres …")
+    with engine.connect() as conn:
+        employers_df = pd.read_sql(
+            text(f"""
+                SELECT DISTINCT employer
+                FROM draft.staging_{TARGET_YEAR}
+                WHERE employer IS NOT NULL
+                  AND length(trim(employer)) > 2
+            """),
+            conn,
+        )
+
+    employers = employers_df["employer"].tolist()
+    log.info(f"  {len(employers):,} distinct employer strings to match")
+
+    f1000_choices  = f1000["norm"].tolist()
+    f1000_companies = f1000["Company"].tolist()
+    f1000_tickers   = f1000["Ticker"].tolist()
+
+    normalised_employers = [normalise(e) for e in employers]
+
+    log.info("Running fuzzy match (this may take 1-3 minutes) …")
+
+    matches = []
+    CHUNK = 10_000
+    for start in range(0, len(normalised_employers), CHUNK):
+        chunk = normalised_employers[start : start + CHUNK]
+        results = process.cdist(
+            chunk,
+            f1000_choices,
+            scorer=fuzz.token_set_ratio,
+            workers=-1,
+            score_cutoff=FUZZY_THRESHOLD,
+            dtype=np.float32,
+        )
+        best_idx   = results.argmax(axis=1)
+        best_score = results.max(axis=1)
+
+        for i, (idx, score) in enumerate(zip(best_idx, best_score)):
+            if score >= FUZZY_THRESHOLD:
+                matches.append({
+                    "employer_raw": employers[start + i],
+                    "company":  f1000_companies[idx],
+                    "ticker":   f1000_tickers[idx],
+                    "match_score": float(score),
+                })
+
+        if (start // CHUNK) % 10 == 0:
+            log.info(f"  … matched {min(start + CHUNK, len(employers)):,} / {len(employers):,}")
+
+    mapping = pd.DataFrame(matches)
+    log.info(f"Matched {len(mapping):,} employer strings to Fortune 1000 companies")
+    return mapping
+
+
+def upload_mapping(engine, mapping: pd.DataFrame):
+    log.info("Writing employer→company mapping to Postgres …")
+    mapping.to_sql(
+        "employer_f1000_mapping",
+        engine,
+        schema=OUT_SCHEMA,
+        if_exists="replace",
+        index=False,
+        method="multi",
+        chunksize=5000,
+    )
+    with engine.connect() as conn:
+        conn.execute(text(
+            f"CREATE INDEX IF NOT EXISTS idx_emp_map_employer "
+            f"ON {OUT_SCHEMA}.employer_f1000_mapping (employer_raw)"
+        ))
+        conn.commit()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# STEP 2b — build FEC committee→candidate bridge table
+# ──────────────────────────────────────────────────────────────────────────────
+
+def build_ccl_bridge(engine, cand_scored: pd.DataFrame):
+    log.info("Loading FEC Candidate-Committee Linkage (ccl.txt) …")
+    ccl_cols = ["CAND_ID", "CAND_ELECTION_YR", "FEC_ELECTION_YR",
+                "CMTE_ID", "CMTE_TP", "CMTE_DSGN", "LINKAGE_ID"]
+    ccl = pd.read_csv(
+        CCL_PATH, sep="|", names=ccl_cols, dtype=str,
+        usecols=["CAND_ID", "CMTE_ID", "CMTE_DSGN"],
+    )
+
+    ccl = ccl[ccl["CMTE_DSGN"] == "P"][["CAND_ID", "CMTE_ID"]].drop_duplicates()
+
+    bridge = ccl.merge(
+        cand_scored[["CAND_ID"]].rename(columns={"CAND_ID": "CAND_ID"}),
+        on="CAND_ID", how="inner",
+    )
+    log.info(f"  {len(bridge):,} committee→candidate links for scored candidates")
+
+    log.info("Writing ccl_bridge to Postgres …")
+    bridge.columns = bridge.columns.str.lower()
+    bridge.to_sql(
+        "ccl_bridge", engine, schema=OUT_SCHEMA,
+        if_exists="replace", index=False, method="multi", chunksize=5000,
+    )
+    with engine.connect() as conn:
+        conn.execute(text(
+            f"CREATE INDEX IF NOT EXISTS idx_ccl_cmte "
+            f"ON {OUT_SCHEMA}.ccl_bridge (cmte_id)"
+        ))
+        conn.commit()
+    return bridge
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# STEP 3 — score direct candidate donations
+# ──────────────────────────────────────────────────────────────────────────────
+
+def score_candidate_donations(engine, cand_scored: pd.DataFrame) -> pd.DataFrame:
+    log.info("Uploading candidate scores (keyed on CAND_ID) to Postgres …")
+    issues = ["abortion_score", "gun_score", "union_score", "env_score"]
+    cand_ref = cand_scored[["CAND_ID"] + issues].copy()
+    cand_ref.columns = cand_ref.columns.str.lower()
+    cand_ref.to_sql(
+        "candidate_scores_ref",
+        engine, schema=OUT_SCHEMA, if_exists="replace",
+        index=False, method="multi", chunksize=5000,
+    )
+    with engine.connect() as conn:
+        conn.execute(text(
+            f"CREATE INDEX IF NOT EXISTS idx_cand_scores_id "
+            f"ON {OUT_SCHEMA}.candidate_scores_ref (cand_id)"
+        ))
+        conn.commit()
+
+    log.info("Querying direct employee→candidate donations …")
+    query = text(f"""
+        WITH matched_donations AS (
+            SELECT
+                m.company,
+                m.ticker,
+                sd.transaction_amt::numeric AS amt,  -- FIX: Removed ABS()
+                cs.abortion_score,
+                cs.gun_score,
+                cs.union_score,
+                cs.env_score
+            FROM   draft.staging_{TARGET_YEAR}       sd
+            JOIN   {OUT_SCHEMA}.employer_f1000_mapping m
+                       ON  sd.employer = m.employer_raw
+            JOIN   {OUT_SCHEMA}.ccl_bridge             ccl
+                       ON  sd.cmte_id = ccl.cmte_id
+            JOIN   {OUT_SCHEMA}.candidate_scores_ref   cs
+                       ON  ccl.cand_id = cs.cand_id
+            WHERE  sd.transaction_amt IS NOT NULL
+              AND  sd.transaction_amt ~ '^-?[0-9]+([.][0-9]+)?$'
+              -- FIX: Prevent a company from having a net 0 transaction sum passing through
+              AND  sd.transaction_amt::numeric != 0 
+              -- OPTIONAL BUT RECOMMENDED: Add these if your staging table has them
+              AND sd.entity_tp = 'IND' 
+              AND (sd.memo_cd IS NULL OR sd.memo_cd != 'X') 
+        )
+        SELECT
+            company,
+            ticker,
+            SUM(amt)                                             AS total_candidate_amt,
+            SUM(amt * abortion_score) / NULLIF(SUM(amt), 0)     AS abortion_score,
+            SUM(amt * gun_score)      / NULLIF(SUM(amt), 0)     AS gun_score,
+            SUM(amt * union_score)    / NULLIF(SUM(amt), 0)     AS union_score,
+            SUM(amt * env_score)      / NULLIF(SUM(amt), 0)     AS env_score,
+            COUNT(*)                                             AS donation_count
+        FROM matched_donations
+        GROUP BY company, ticker
+    """)
+
+    with engine.connect() as conn:
+        df = pd.read_sql(query, conn)
+
+    log.info(f"Candidate scoring: {len(df):,} companies with direct-donation data")
+    return df
+
+# ──────────────────────────────────────────────────────────────────────────────
+# STEP 4 — score PAC donations
+# ──────────────────────────────────────────────────────────────────────────────
+
+def score_pac_donations(engine, pac: pd.DataFrame) -> pd.DataFrame:
+    log.info("Uploading PAC scores to Postgres …")
+    if "percent_tracked" in pac.columns:
+        pac_upload = pac[pac["percent_tracked"] >= MIN_PAC_COVERAGE].copy()
+        log.info(
+            f"  {len(pac):,} PACs in file → {len(pac_upload):,} kept "
+            f"(≥ {MIN_PAC_COVERAGE}% tracked)"
+        )
+    else:
+        pac_upload = pac.copy()
+        log.info(f"  {len(pac_upload):,} PACs loaded (no coverage filter — percent_tracked absent)")
+
+    pac_upload.to_sql(
+        "pac_scores_ref",
+        engine, schema=OUT_SCHEMA, if_exists="replace",
+        index=False, method="multi", chunksize=5000,
+    )
+    with engine.connect() as conn:
+        conn.execute(text(
+            f"CREATE INDEX IF NOT EXISTS idx_pac_cmte "
+            f"ON {OUT_SCHEMA}.pac_scores_ref (cmte_id)"
+        ))
+        conn.commit()
+
+    log.info("Querying PAC donations …")
+    query = text(f"""
+        WITH pac_donations AS (
+            SELECT
+                m.company,
+                m.ticker,
+                sd.transaction_amt::numeric AS amt, -- FIX: Removed ABS()
+                ps.abortion_score,
+                ps.gun_score,
+                ps.union_score,
+                ps.env_score
+            FROM   draft.staging_{TARGET_YEAR}  sd
+            JOIN   {OUT_SCHEMA}.employer_f1000_mapping m
+                       ON sd.employer = m.employer_raw
+            JOIN   {OUT_SCHEMA}.pac_scores_ref ps
+                       ON sd.cmte_id = ps.cmte_id
+            WHERE  sd.transaction_amt IS NOT NULL
+              AND  sd.transaction_amt ~ '^-?[0-9]+([.][0-9]+)?$'
+              AND  sd.transaction_amt::numeric != 0
+              -- Prevent Double Counting Conduits (ActBlue/WinRed)
+              AND  sd.cmte_id NOT IN ('C00401224', 'C00694323') 
+        )
+        SELECT
+            company,
+            ticker,
+            SUM(amt)                                            AS total_pac_amt,
+            SUM(amt * abortion_score) / NULLIF(SUM(amt), 0)    AS abortion_score,
+            SUM(amt * gun_score)      / NULLIF(SUM(amt), 0)    AS gun_score,
+            SUM(amt * union_score)    / NULLIF(SUM(amt), 0)    AS union_score,
+            SUM(amt * env_score)      / NULLIF(SUM(amt), 0)    AS env_score,
+            COUNT(*)                                            AS donation_count
+        FROM pac_donations
+        GROUP BY company, ticker
+    """)
+
+    with engine.connect() as conn:
+        df = pd.read_sql(query, conn)
+
+    log.info(f"PAC scoring: {len(df):,} companies with data")
+    return df
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# STEP 5 — combine into final scores
+# ──────────────────────────────────────────────────────────────────────────────
+
+def combine_scores(
+    f1000: pd.DataFrame,
+    cand_scores: pd.DataFrame,
+    pac_scores: pd.DataFrame,
+) -> pd.DataFrame:
+    log.info("Combining candidate and PAC scores …")
+
+    base = f1000[["Company", "Ticker"]].copy()
+
+    cand_scores = cand_scores.rename(columns={
+        "abortion_score":      "c_abortion",
+        "gun_score":           "c_gun",
+        "union_score":         "c_union",
+        "env_score":           "c_env",
+        "total_candidate_amt": "c_amt",
+        "donation_count":      "c_count",
+    })
+    pac_scores = pac_scores.rename(columns={
+        "abortion_score": "p_abortion",
+        "gun_score":      "p_gun",
+        "union_score":    "p_union",
+        "env_score":      "p_env",
+        "total_pac_amt":  "p_amt",
+        "donation_count": "p_count",
+    })
+
+    merged = (
+        base
+        .merge(cand_scores[["company","ticker","c_abortion","c_gun","c_union","c_env","c_amt","c_count"]],
+               left_on=["Company","Ticker"], right_on=["company","ticker"], how="left")
+        .drop(columns=["company","ticker"])
+        .merge(pac_scores[["company","ticker","p_abortion","p_gun","p_union","p_env","p_amt","p_count"]],
+               left_on=["Company","Ticker"], right_on=["company","ticker"], how="left")
+        .drop(columns=["company","ticker"])
+    )
+
+    merged["c_amt"]   = merged["c_amt"].fillna(0)
+    merged["p_amt"]   = merged["p_amt"].fillna(0)
+    merged["c_count"] = merged["c_count"].fillna(0).astype(int)
+    merged["p_count"] = merged["p_count"].fillna(0).astype(int)
+    merged["total_donations"] = merged["c_amt"] + merged["p_amt"]
+
+    merged["has_direct"] = merged["c_amt"] > 0
+    merged["has_pac"]    = merged["p_amt"] > 0
+    merged["source"] = np.select(
+        [merged["has_direct"] & merged["has_pac"],
+         merged["has_direct"],
+         merged["has_pac"]],
+        ["both", "direct_only", "pac_only"],
+        default="none",
+    )
+
+    issue_map = {
+        "abortion": ("c_abortion", "p_abortion"),
+        "gun":      ("c_gun",      "p_gun"),
+        "union":    ("c_union",    "p_union"),
+        "env":      ("c_env",      "p_env"),
+    }
+
+    for issue, (c_col, p_col) in issue_map.items():
+        c_val = merged[c_col].fillna(0) * merged["c_amt"]
+        p_val = merged[p_col].fillna(0) * merged["p_amt"]
+        total = merged["total_donations"]
+
+        raw_score = (c_val + p_val) / total.replace(0, np.nan)
+        merged[f"{issue}_score"] = raw_score.round(2)
+
+        merged[f"{issue}_lean"] = ((raw_score - 50) / 50).round(4)
+
+    final_cols = [
+        "Company", "Ticker",
+        "total_donations", "c_amt", "p_amt", "c_count", "p_count",
+        "source",
+        "abortion_score", "gun_score", "union_score", "env_score",
+        "abortion_lean",  "gun_lean",  "union_lean",  "env_lean",
+    ]
+
+    return merged[final_cols].sort_values("total_donations", ascending=False)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# STEP 6 — write outputs
+# ──────────────────────────────────────────────────────────────────────────────
+
+def write_outputs(engine, cand, pac, final):
+    log.info("Generating final output summary …")
+    
+    csv_path = Path(f"{TARGET_YEAR}_company_final_scores.csv")
+    final.to_csv(csv_path, index=False)
+    log.info(f"CSV saved → {csv_path.resolve()}")
+
+    
+    log.info(f"Final pipeline check for year {TARGET_YEAR} completed.")
+
+
+if __name__ == "__main__":
+    engine = create_engine(DB_URL)
+
+    # Step 1 — load & merge
+    f1000, cand_scored, pac, boards = load_reference_data()
+
+    # Step 2 — mapping
+    mapping = build_employer_mapping(engine, f1000)
+    upload_mapping(engine, mapping)
+
+    # Step 2b — build FEC committee→candidate bridge
+    build_ccl_bridge(engine, cand_scored)
+
+    # Step 3 — candidate scoring
+    cand_scores = score_candidate_donations(engine, cand_scored)
+    cand_scores.to_sql(
+        "company_candidate_scores", engine, schema=OUT_SCHEMA,
+        if_exists="replace", index=False, method="multi", chunksize=500,
+    )
+
+    # Step 4 — PAC scoring
+    pac_scores = score_pac_donations(engine, pac)
+    pac_scores.to_sql(
+        "company_pac_scores", engine, schema=OUT_SCHEMA,
+        if_exists="replace", index=False, method="multi", chunksize=500,
+    )
+
+    # Step 5 — combine
+    final = combine_scores(f1000, cand_scores, pac_scores)
+
+    # Step 6 — write
+    write_outputs(engine, cand_scores, pac_scores, final)
+
+    log.info("=== Pipeline complete ===")
+    source_counts = final["source"].value_counts()
+    for src, n in source_counts.items():
+        log.info(f"  {src:<12}: {n:,} companies")
