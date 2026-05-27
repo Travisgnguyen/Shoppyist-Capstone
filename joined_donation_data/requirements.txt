@@ -1,0 +1,60 @@
+Requirements for shoppyist.joined_donation_inputs_pg
+
+Build file:
+- sql/postgres/004_scoring_input_tables.sql
+
+What shoppyist.joined_donation_inputs_pg contains:
+- One row per individual contribution after company matching and candidate matching.
+- Donor details: donor name, employer, normalized employer, occupation, amount, date, cycle, and whether the occupation looks like C-suite/executive.
+- Company attribution: matched_company, company_match_method, and company_match_score.
+- Recipient committee details: recipient committee ID, committee name, designation, type, party, organization type, and connected organization name.
+- Candidate linkage details: candidate ID, candidate name, office, party, principal campaign committee, election year, office state/district, incumbent/challenger/open-seat flag, and candidate status.
+- Linkage metadata: whether the contribution was linked through the FEC candidate-committee linkage file or through the candidate master principal campaign committee.
+- Issue scores joined by candidate ID: abortion, environment, gun_control, labor, palestine, and imputed.
+- contribution_source is set to "individual" for every row in this table.
+
+How rows are matched:
+- Contributions are matched to recipient committees by recipient_cmte_id.
+- Recipient committees are matched to candidates through candidate_committee_map_pg.
+- If multiple candidates match the same contribution, the SQL keeps one best match:
+  - prefer a non-null candidate,
+  - prefer the candidate election year equal to the contribution cycle,
+  - then prefer the closest election year,
+  - then prefer FEC candidate-committee linkage over candidate master PCC fallback.
+- Candidate and committee descriptive fields are left joined, so rows can remain even when candidate or committee details are missing.
+- Issue scores are left joined by cand_id, so score columns can be null for unscored candidates.
+
+Required setup files:
+- sql/postgres/001_fec_raw_schema.sql
+- scripts/import_fec_to_postgres.py
+- sql/postgres/002_fec_clean_tables.sql
+- scripts/load_postgres_scoring_refs.py
+- scripts/fetch_issue_scores.py
+
+Immediate Postgres inputs:
+- shoppyist.scoring_contributions_pg
+- shoppyist.candidate_committee_map_pg
+- shoppyist.fec_candidates_clean
+- shoppyist.fec_committees_clean
+- shoppyist.candidate_issue_scores
+
+Raw/source data needed:
+- data/raw/fec/<cycle>/itcont.txt or data/raw/fec/<cycle>/indivYY.zip
+- data/raw/fec/<cycle>/cnYY.zip or data/raw/fec/<cycle>/cn.txt
+- data/raw/fec/<cycle>/cclYY.zip or data/raw/fec/<cycle>/ccl.txt
+- data/raw/fec/<cycle>/cmYY.zip or data/raw/fec/<cycle>/cm.txt
+- data/clean/joined_donation_inputs.csv
+- data/clean/company_pac_committees.csv
+- data/clean/candidate_issue_scores.csv
+
+Raw issue-score sources:
+- data/raw/candidate_issue_scores.csv, if present
+- data/raw/SANDBOX Shoppyist Union Scores - Shoppyist Scores (1).csv
+- data/raw/candidate_issue_scores_supplement.csv
+- data/raw/external_issue_scores.csv
+- data/raw/planned_parenthood_scores.csv
+- data/raw/goa_scores.csv
+
+Note:
+- scripts/load_postgres_scoring_refs.py requires data/clean/company_pac_committees.csv, but that file is for the PAC inputs table later in the same SQL script. It is not directly used by shoppyist.joined_donation_inputs_pg.
+- The repo references shoppyist.candidate_issue_scores in SQL, but does not appear to include a dedicated Postgres loader for that table. It should be loaded from data/clean/candidate_issue_scores.csv before running sql/postgres/004_scoring_input_tables.sql.
