@@ -1,0 +1,45 @@
+To apply the HAR-RV (Heterogeneous Autoregressive Model of Realized Volatility) framework to your specific dataset, you have to fundamentally adapt the time horizons. Standard HAR-RV was built for Wall Street, using 1-day, 5-day (weekly), and 22-day (monthly) trading windows. 
+
+Political spending for a project like Shoppyist operates on an entirely different biological clock. Daily data will be far too sparse—a company might not have a single employee donation on a random Tuesday in February. 
+
+Here is the best, most effective way to modify and apply HAR-RV to your FEC SQL table.
+
+### Phase 1: Redefining the Heterogeneous Time Horizons
+You need to align the model’s "memory" with the structural realities of corporate political spending and FEC reporting deadlines. 
+
+* **The Short-Term (V^(w) - 1 Week):** Captures immediate, reactive volatility. If a PR crisis hits or a controversial bill is introduced, employee donations (from entries like "donor_occupation": "DIR SYSTEMS ENGINEERING") will spike or halt within days.
+* **The Medium-Term (V^(q) - 1 Quarter / 12 Weeks):** Aligns with corporate quarterly earnings and FEC quarterly reporting deadlines. This captures the organized, deliberate distribution of PAC money.
+* **The Long-Term (V^(c) - 1 Election Cycle / 104 Weeks):** The political macro-environment. Volatility behaves entirely differently in a midterm November versus an off-year March. A 2-year rolling window forces the model to understand where it sits in the broader election cycle.
+
+### Phase 2: Data Aggregation & Target Engineering (The Pandas Logic)
+Using your provided SQL structure, you first need to construct the continuous volatility series for the model to train on.
+
+1.  **Calculate the Base Score:** Group the data by `ticker` and `transaction_dt` (converted to a weekly frequency). Calculate the company's weekly political alignment score using the `transaction_amt` and your specific issue-scoring logic.
+2.  **Calculate Realized Volatility (RV):** Compute the rolling standard deviation of that weekly score. This continuous numeric series is your foundation.
+3.  **Construct the Lags:** For a given week t, calculate the independent variables:
+    * RV_t^(w) = The realized volatility of the previous 1 week.
+    * RV_t^(q) = The average weekly realized volatility over the previous 12 weeks.
+    * RV_t^(c) = The average weekly realized volatility over the previous 104 weeks.
+
+### Phase 3: The Base Regression
+Because HAR-RV is technically just an Ordinary Least Squares (OLS) regression, it is incredibly fast and transparent. You are predicting next week's volatility (RV_{t+1}):
+
+RV_{t+1} = β_0 + β_w * RV_t^(w) + β_q * RV_t^(q) + β_c * RV_t^(c) + ε_{t+1}
+
+When you run this regression, the β coefficients will explicitly tell you how much weight the model puts on short-term panic versus long-term cyclical trends.
+
+### Phase 4: The "Best" Modification: Upgrading to HARX-RV
+The biggest weakness of standard HAR-RV is that it ignores the rich categorical metadata you have extracted, like `donor_occupation` or `match_tier`. You can fix this by upgrading to a HARX-RV model (HAR with eXogenous variables). 
+
+You simply add engineered features from your SQL table directly into the linear regression equation to act as multipliers or dampeners:
+
+1.  **Match Confidence Penalty:** You have `match_tier` and `match_confidence` (e.g., "EXACT_NOSUFFIX"). Create a weekly ratio: *Percentage of transactions this week that are high confidence.* If this ratio suddenly drops, it implies data uncertainty is rising, which should artificially inflate your volatility prediction band. Add this ratio as a variable (X_match).
+2.  **Donor Diversity (HHI):** Count the unique `donor_name` or `donor_occupation` values per week. A $10,000 shift caused by one executive ("EXEC REGIONAL SERVICE SALES MANAGER") means something different structurally than a $10,000 shift caused by 400 different lower-level employees. Add a metric for donor concentration (X_diversity).
+3.  **The PAC Indicator:** Create a binary flag if a massive PAC-to-PAC transfer occurred in the previous week, acting as a shock variable (X_shock).
+
+The final, highly optimized equation for your pipeline becomes:
+
+RV_{t+1} = β_0 + β_w * RV_t^(w) + β_q * RV_t^(q) + β_c * RV_t^(c) + γ_1 * X_match + γ_2 * X_diversity + ε_{t+1}
+
+### Why this is highly effective for this dataset
+By implementing HARX-RV, you get the best of both worlds. You bypass the complex, black-box hyperparameter tuning of XGBoost and the heavy computational load of Stochastic Volatility. You get a model that calculates in milliseconds, natively respects the 2-year election cycle, and explicitly shows stakeholders exactly how much an influx of low-tier matched donations impacts the company's projected scoring stability.
